@@ -13,6 +13,7 @@ setuptools.setup(
     long_description_content_type="text/markdown",
     url="https://github.com/cbosdo/kang",
     packages=["kang"],
+    package_data={"kang": ["places.json"]},
     entry_points={"console_scripts": ["kang = kang.kang:main"]},
     classifiers=[
         "Programming Language :: Python :: 3",
