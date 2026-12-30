@@ -11,6 +11,7 @@ import json
 import locale
 import logging
 import os.path
+import pkgutil
 import re
 import subprocess
 import sys
@@ -47,6 +48,9 @@ def load_configuration():
             except:
                 log.error("Failed to load configuration from %s", CONFIG_FILE)
 
+    global PLACE_NAMES
+    PLACE_NAMES = _place_names(config.get("places", DEFAULT_PLACES))
+
     level = config.get("log_level", "warning")
     all_levels = [logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR]
     matching = [
@@ -71,12 +75,44 @@ ACCENTED_MONTHS = {
     "decembre": "décembre",
 }
 
+
+def _normalize(text):
+    text = text.strip().lower()
+    for pattern, repl in ACCENTS_MAP.items():
+        text = re.sub(pattern, repl, text)
+    return re.sub(" +", " ", text)
+
+
+def _place_names(places):
+    """Validate display names without allowing configuration to change the wiring."""
+    pins = kang.relays.START_PINS
+    if not isinstance(places, dict) or set(places) != {str(pin) for pin in pins}:
+        raise ValueError(f"places must specify a name for each relay in {pins}")
+    names = {}
+    for pin in pins:
+        name = places[str(pin)]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"places must have a non-empty name for relay {pin}")
+        names[pin] = name.strip()
+    if len({_normalize(name) for name in names.values()}) != len(names):
+        raise ValueError("places must have distinct names")
+    return names
+
+
+DEFAULT_PLACES = json.loads(pkgutil.get_data("kang", "places.json"))
+PLACE_NAMES = _place_names(DEFAULT_PLACES)
+
+
+class UnknownPlaceError(ValueError):
+    pass
+
+
 COMMANDS = [
     {
         "pattern": re.compile("^(?:demarrer?|allumer?)$", re.IGNORECASE),
         "fn": "start_heating",
         "command": "Démarrer",
-        "help": "démarre le chauffage dans l'église et le hall",
+        "help": "démarre le chauffage dans tous les lieux",
         "help_group": "demarrer",
     },
     {
@@ -104,15 +140,15 @@ COMMANDS = [
             "^(?:demarrer?|allumer?) dans (?P<place>.+)$", re.IGNORECASE
         ),
         "fn": "start_heating",
-        "command": "Démarrer dans ...",
-        "help": "démarre le chauffage dans l'église ou le hall",
+        "command": "Démarrer dans {places}",
+        "help": "démarre le chauffage dans un lieu",
         "help_group": "demarrer",
     },
     {
         "pattern": re.compile("^(?:arreter?|eteindre|eteind)$", re.IGNORECASE),
         "fn": "stop_heating",
         "command": "Arrêter",
-        "help": "arrête le chauffage dans l'église et le hall",
+        "help": "arrête le chauffage dans tous les lieux",
         "help_group": "arreter",
     },
     {
@@ -120,8 +156,8 @@ COMMANDS = [
             "^(?:arreter?|eteindre|eteind) dans (?P<place>.+)$", re.IGNORECASE
         ),
         "fn": "stop_heating",
-        "command": "Arrêter dans ...",
-        "help": "arrête le chauffage dans l'église ou dans le hall",
+        "command": "Arrêter dans {places}",
+        "help": "arrête le chauffage dans un lieu",
         "help_group": "arreter",
     },
     {
@@ -223,12 +259,10 @@ def help(dest, matcher):
         f"- Aide {cmd.get('help_group')}" for cmd in COMMANDS if cmd.get("help_group")
     }
     if matcher.group(1):
-        group = matcher.group(1).lower()
-        for pattern, repl in ACCENTS_MAP.items():
-            group = re.sub(pattern, repl, group)
-
+        group = _normalize(matcher.group(1))
+        places = " ou ".join(PLACE_NAMES.values())
         commands_help = [
-            "- {}".format(cmd["command"])
+            "- " + cmd["command"].format(places=places)
             for cmd in COMMANDS
             if cmd.get("help_group") == group
         ]
@@ -243,16 +277,12 @@ def _get_places(matcher):
     """
     Convert the text sent by the user into a known place
     """
-    places = []
-    if matcher and matcher.group("place") is not None:
-        place_input = matcher.group("place").lower()
-        if place_input in ["l'église", "l'eglise"]:
-            places = [kang.relays.CHURCH]
-        elif place_input in ["le hall"]:
-            places = [kang.relays.HALL]
-    else:
-        places = [kang.relays.CHURCH, kang.relays.HALL]
-    return places
+    if not matcher or matcher.group("place") is None:
+        return list(PLACE_NAMES)
+    for pin, name in PLACE_NAMES.items():
+        if _normalize(name) == matcher.group("place"):
+            return [pin]
+    raise UnknownPlaceError
 
 
 def _get_date_time(matcher):
@@ -278,8 +308,7 @@ def _format_places(places):
     """
     Convert the places into user-readable strings
     """
-    place_map = {kang.relays.CHURCH: "l'église", kang.relays.HALL: "le hall"}
-    return [place_map[place] for place in places]
+    return [PLACE_NAMES[place] for place in places]
 
 
 def start_heating(dest, matcher=None):
@@ -519,13 +548,7 @@ def process_command(sms, sim):
     """
     Process the received message and trigger the proper action
     """
-    # Replace the accented characters
-    message = sms.message.lower().strip()
-    for pattern, repl in ACCENTS_MAP.items():
-        message = re.sub(pattern, repl, message)
-
-    # squash consecutive spaces
-    message = re.sub(" +", " ", message)
+    message = _normalize(sms.message)
 
     processed = False
     for cmd in COMMANDS:
@@ -533,7 +556,10 @@ def process_command(sms, sim):
         if matcher:
             processed = True
             if cmd["pattern"].groups > 0:
-                response = globals()[cmd["fn"]](sms.number, matcher)
+                try:
+                    response = globals()[cmd["fn"]](sms.number, matcher)
+                except UnknownPlaceError:
+                    response = kang.sim.Sms(sms.number, "Lieu inconnu")
             else:
                 response = globals()[cmd["fn"]](sms.number)
 
